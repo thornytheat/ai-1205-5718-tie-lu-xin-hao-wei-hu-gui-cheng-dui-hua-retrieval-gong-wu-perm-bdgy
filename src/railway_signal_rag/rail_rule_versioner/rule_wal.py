@@ -61,12 +61,136 @@ def init_versioner_schema(conn: sqlite3.Connection) -> None:
             epoch_seq INTEGER NOT NULL,
             updated_at TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS rule_switch_batches (
+            batch_id TEXT PRIMARY KEY,
+            request_hash TEXT NOT NULL,
+            status TEXT NOT NULL,
+            as_of_utc TEXT NOT NULL,
+            actor_id TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            request_json TEXT NOT NULL,
+            adjudication_json TEXT NOT NULL,
+            outcome_json TEXT NOT NULL,
+            activated_rule_ids_json TEXT NOT NULL,
+            held_rule_ids_json TEXT NOT NULL,
+            epoch_seq_before INTEGER NOT NULL,
+            epoch_seq_after INTEGER NOT NULL,
+            published_at_utc TEXT NOT NULL,
+            replay_count INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS rule_switch_batch_items (
+            batch_id TEXT NOT NULL,
+            item_id TEXT NOT NULL,
+            rule_id TEXT NOT NULL,
+            clause_family_id TEXT NOT NULL,
+            revision_number INTEGER NOT NULL,
+            group_id TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            time_state TEXT NOT NULL,
+            reason_code TEXT NOT NULL,
+            effective_from TEXT NOT NULL,
+            effective_to TEXT,
+            cross_refs_json TEXT NOT NULL,
+            supersedes_rule_id TEXT,
+            payload_json TEXT NOT NULL,
+            PRIMARY KEY (batch_id, item_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_batch_items_rule
+            ON rule_switch_batch_items(rule_id);
+
+        CREATE TABLE IF NOT EXISTS tech_rule_revisions (
+            revision_uid TEXT PRIMARY KEY,
+            rule_id TEXT NOT NULL,
+            clause_family_id TEXT NOT NULL,
+            revision_number INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            effective_from TEXT NOT NULL,
+            effective_to TEXT,
+            bureau TEXT NOT NULL,
+            depot TEXT NOT NULL,
+            line_code TEXT NOT NULL,
+            clearance_level TEXT NOT NULL,
+            title TEXT NOT NULL,
+            subsystem TEXT NOT NULL,
+            raw_text TEXT NOT NULL,
+            logged_rank INTEGER NOT NULL DEFAULT 1,
+            logged_clicks INTEGER NOT NULL DEFAULT 0,
+            logged_impressions INTEGER NOT NULL DEFAULT 1,
+            row_version INTEGER NOT NULL DEFAULT 1,
+            batch_id TEXT,
+            cross_refs_json TEXT NOT NULL DEFAULT '[]',
+            recorded_at_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_revisions_rule_window
+            ON tech_rule_revisions(rule_id, effective_from);
+        CREATE INDEX IF NOT EXISTS idx_revisions_batch
+            ON tech_rule_revisions(batch_id);
         """
     )
+
+    # Forward migration: batch lineage / cross-reference columns on the
+    # materialized current-state catalog (older WAL files created by earlier
+    # snapshots lack them).
+    rule_cols = {row["name"] for row in conn.execute("PRAGMA table_info(tech_rules)").fetchall()}
+    if "batch_id" not in rule_cols:
+        conn.execute("ALTER TABLE tech_rules ADD COLUMN batch_id TEXT")
+    if "cross_refs_json" not in rule_cols:
+        conn.execute("ALTER TABLE tech_rules ADD COLUMN cross_refs_json TEXT")
+
     row = conn.execute("SELECT epoch_seq FROM epoch_meta WHERE id = 1").fetchone()
     if row is None:
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         conn.execute("INSERT INTO epoch_meta (id, epoch_seq, updated_at) VALUES (1, 1, ?)", (now,))
+
+
+def backfill_revision_history(conn: sqlite3.Connection) -> int:
+    """Copy materialized tech_rules rows into the append-only revision ledger.
+
+    The ledger preserves every clause's original text and half-open window so
+    point-in-time readback can still return the old regulation when the new
+    revision has since taken over. Idempotent via deterministic ``revision_uid``
+    and ``INSERT OR IGNORE`` (safe under concurrent publishers). Rows owned by a
+    batch publication already have their own ledger entry and are skipped here.
+    """
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rows = conn.execute("SELECT * FROM tech_rules").fetchall()
+    inserted = 0
+    for r in rows:
+        row_batch_id = r["batch_id"] if "batch_id" in r.keys() else None
+        if row_batch_id:
+            # Batch publisher writes the authoritative revision ledger row.
+            continue
+        uid = f"{r['rule_id']}#r{int(r['revision_number'])}#seed"
+        cross_json = r["cross_refs_json"] if "cross_refs_json" in r.keys() and r["cross_refs_json"] else "[]"
+        cur = conn.execute(
+            "SELECT 1 FROM tech_rule_revisions WHERE revision_uid = ?", (uid,)
+        ).fetchone()
+        if cur is not None:
+            continue
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO tech_rule_revisions (
+                revision_uid, rule_id, clause_family_id, revision_number, status,
+                effective_from, effective_to, bureau, depot, line_code, clearance_level,
+                title, subsystem, raw_text, logged_rank, logged_clicks, logged_impressions,
+                row_version, batch_id, cross_refs_json, recorded_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                uid, r["rule_id"], r["clause_family_id"], int(r["revision_number"]), r["status"],
+                r["effective_from"], r["effective_to"], r["bureau"], r["depot"], r["line_code"],
+                r["clearance_level"], r["title"], r["subsystem"], r["raw_text"],
+                int(r["logged_rank"]), int(r["logged_clicks"]), int(r["logged_impressions"]),
+                int(r["row_version"]),
+                row_batch_id,
+                cross_json, now,
+            ),
+        )
+        if cur.rowcount and cur.rowcount > 0:
+            inserted += 1
+    return inserted
 
 
 def seed_catalog_if_empty(
@@ -151,6 +275,10 @@ def load_rules_and_acls(
             logged_clicks=int(r["logged_clicks"]),
             logged_impressions=int(r["logged_impressions"]),
             row_version=int(r["row_version"]),
+            batch_id=r["batch_id"] if "batch_id" in r.keys() else None,
+            cross_refs=tuple(json.loads(r["cross_refs_json"]))
+            if "cross_refs_json" in r.keys() and r["cross_refs_json"]
+            else (),
         )
         for r in rule_rows
     ]
@@ -185,6 +313,7 @@ def build_epoch_snapshot(
                 "effective_from": r.effective_from,
                 "effective_to": r.effective_to,
                 "row_version": r.row_version,
+                "batch_id": r.batch_id,
             }
             for r in sorted(rules, key=lambda x: x.rule_id)
         ]

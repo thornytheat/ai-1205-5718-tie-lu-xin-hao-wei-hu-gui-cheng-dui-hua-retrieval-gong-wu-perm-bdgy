@@ -15,6 +15,10 @@ class RevisionChainStatus(str, Enum):
     REVOKED = "REVOKED"
     DRAFT = "DRAFT"
     SUSPENDED = "SUSPENDED"
+    # Batch switch published but its cross-reference coherence group is not yet
+    # fully due: the whole group is materialized as SCHEDULED and must stay out
+    # of effective retrieval until every companion clause reaches its window.
+    SCHEDULED = "SCHEDULED"
 
 
 INACTIVE_STATUSES = {
@@ -23,6 +27,7 @@ INACTIVE_STATUSES = {
     RevisionChainStatus.REVOKED,
     RevisionChainStatus.DRAFT,
     RevisionChainStatus.SUSPENDED,
+    RevisionChainStatus.SCHEDULED,
 }
 
 

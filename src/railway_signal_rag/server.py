@@ -9,7 +9,7 @@ from dataclasses import asdict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from .depot_acl_pruner import RuleClauseAccess
 from .interlock_turn_parser import TurnUtterance
@@ -23,6 +23,11 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/api/v1/signal/query", "summary": "Execute multi-turn RAG troubleshooting query"},
     {"method": "POST", "path": "/api/v1/signal/acl/prune", "summary": "Preview pre-retrieval depot ACL pruning"},
     {"method": "POST", "path": "/api/v1/signal/rules/mutate", "summary": "Optimistic-locked rule abolition or ACL tightening"},
+    {"method": "POST", "path": "/api/v1/signal/rules/batch-switch", "summary": "Idempotent batch version switch with coherence adjudication"},
+    {"method": "POST", "path": "/api/v1/signal/batch/readback", "summary": "Read back actually effective batch clauses via the basis sheet chain"},
+    {"method": "GET", "path": "/api/v1/signal/batches/{batch_id}/readback", "summary": "Pinned-snapshot batch readback at optional as_of_utc"},
+    {"method": "POST", "path": "/api/v1/signal/batches/release", "summary": "Release held cross-reference groups whose companions are due"},
+    {"method": "GET", "path": "/api/v1/signal/rules/history", "summary": "Point-in-time original-text revision history"},
     {"method": "POST", "path": "/api/v1/signal/degraded-check", "summary": "Execute degraded OOD/stale-version/revocation suite"},
 )
 
@@ -62,7 +67,9 @@ class SignalRagRequestHandler(BaseHTTPRequestHandler):
         return data
 
     def do_GET(self) -> None:
-        path = urlparse(self.path).path
+        parsed_url = urlparse(self.path)
+        path = parsed_url.path
+        query = parse_qs(parsed_url.query)
         engine = self.server.engine
         if path == "/healthz":
             _, _, snapshot = engine.versioner.get_snapshot()
@@ -93,6 +100,35 @@ class SignalRagRequestHandler(BaseHTTPRequestHandler):
                     "reconciliation": asdict(reconcile),
                 },
             )
+            return
+
+        if path == "/api/v1/signal/rules/history":
+            rule_id = (query.get("rule_id") or [None])[0]
+            as_of = (query.get("as_of_utc") or [None])[0]
+            entries = engine.versioner.read_rule_history(rule_id=rule_id, as_of_utc=as_of)
+            self._send_json(
+                HTTPStatus.OK,
+                {"rule_id": rule_id, "as_of_utc": as_of, "revisions": [asdict(e) for e in entries]},
+            )
+            return
+
+        if path.startswith("/api/v1/signal/batches/") and path.endswith("/readback"):
+            batch_id = path[len("/api/v1/signal/batches/") : -len("/readback")].strip("/")
+            batch_id = unquote(batch_id)
+            as_of = (query.get("as_of_utc") or [None])[0]
+            query_text = (query.get("query") or [None])[0]
+            credential_id = (query.get("credential_id") or [None])[0]
+            try:
+                result = engine.readback_batch_basis_sheet(
+                    batch_id=batch_id,
+                    as_of_utc=as_of,
+                    query_text=query_text,
+                    credential=credential_id,
+                )
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "ERR_BATCH_NOT_FOUND", "detail": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "ERR_ROUTE_NOT_FOUND", "path": path})
@@ -171,6 +207,53 @@ class SignalRagRequestHandler(BaseHTTPRequestHandler):
             outcome = engine.mutate_and_propagate(req)
             status = HTTPStatus.OK if outcome["accepted"] else HTTPStatus.CONFLICT
             self._send_json(status, outcome)
+            return
+
+        if path == "/api/v1/signal/rules/batch-switch":
+            try:
+                result = engine.publish_batch_switch(body)
+            except (ValueError, TypeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "ERR_INVALID_BATCH_PAYLOAD", "detail": str(exc)})
+                return
+            status = HTTPStatus.OK if result.get("accepted") else HTTPStatus.CONFLICT
+            self._send_json(status, result)
+            return
+
+        if path == "/api/v1/signal/batch/readback":
+            try:
+                result = engine.readback_batch_basis_sheet(
+                    batch_id=body.get("batch_id"),
+                    as_of_utc=body.get("as_of_utc"),
+                    query_text=body.get("query_text") or body.get("query"),
+                    credential=body.get("credential_id") or body.get("credential"),
+                    session_id=body.get("session_id"),
+                )
+            except KeyError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "ERR_BATCH_NOT_FOUND", "detail": str(exc)})
+                return
+            except (ValueError, TypeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "ERR_INVALID_READBACK_PAYLOAD", "detail": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, result)
+            return
+
+        if path == "/api/v1/signal/batches/release":
+            result = engine.release_batch_groups(
+                as_of_utc=body.get("as_of_utc"),
+                batch_id=body.get("batch_id"),
+            )
+            self._send_json(HTTPStatus.OK, result)
+            return
+
+        if path == "/api/v1/signal/batch/adjudicate":
+            from .rail_rule_versioner import VersionSwitchBatch
+
+            try:
+                batch = VersionSwitchBatch.from_payload(body)
+                adjudication = engine.versioner.adjudicate_batch(batch, body.get("as_of_utc"))
+                self._send_json(HTTPStatus.OK, {"adjudication": asdict(adjudication)})
+            except (ValueError, TypeError) as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "ERR_INVALID_BATCH_PAYLOAD", "detail": str(exc)})
             return
 
         if path == "/api/v1/signal/degraded-check":

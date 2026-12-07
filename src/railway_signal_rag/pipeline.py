@@ -26,6 +26,8 @@ from .rail_rule_versioner import (
     RuleMutationRequest,
     VersionedAclState,
     VersionedRuleState,
+    VersionSwitchBatch,
+    batch_switch,
 )
 from .relay_span_verifier import (
     GroundableClause,
@@ -236,7 +238,24 @@ class SignalRagEngine:
         prune_report = self.acl_pruner.prune_clauses(cred, clause_access_list)
         allowed_set = set(prune_report.allowed_rule_ids)
 
-        ttl_result = self.ttl_filter.filter_active_revisions(eval_ts)
+        # Pin the TTL evaluation to the exact catalog snapshot loaded for this
+        # sheet: a concurrent batch commit can swap the shared TTL catalog, but
+        # this basis sheet must score and verify one and the same generation.
+        catalog_rev_records = [
+            RuleRevisionRecord(
+                rule_id=r.rule_id,
+                clause_family_id=r.clause_family_id,
+                revision_number=r.revision_number,
+                status=RevisionChainStatus(r.status),
+                effective_from=r.effective_from,
+                effective_to=r.effective_to,
+                row_version=r.row_version,
+            )
+            for r in rules
+        ]
+        ttl_result = self.ttl_filter.filter_active_revisions(
+            eval_ts, subset_records=catalog_rev_records
+        )
         valid_set = set(ttl_result.valid_rule_ids)
 
         eligible_ids = sorted(allowed_set & valid_set)
@@ -384,6 +403,325 @@ class SignalRagEngine:
             "invalidated_modules": list(outcome.invalidated_modules),
             "epoch_snapshot": asdict(outcome.snapshot),
             "propagation": asdict(outcome.propagation) if outcome.propagation else None,
+        }
+
+    # ------------------------------------------------------------------
+    # Batch version switch (成批换版) entry + basis-sheet readback
+    # ------------------------------------------------------------------
+
+    def publish_batch_switch(
+        self,
+        batch: VersionSwitchBatch | dict[str, Any],
+        as_of_utc: str | None = None,
+    ) -> dict[str, Any]:
+        """Publish an idempotent batch switch and propagate cache invalidation."""
+        outcome = self.versioner.publish_batch(batch, as_of_utc=as_of_utc)
+        if outcome.accepted and outcome.propagation is not None:
+            self._sync_downstream_catalogs()
+            self.hybrid_ranker.invalidate_cache(outcome.snapshot.combined_epoch_hash)
+            self.ttl_filter.invalidate_cache(outcome.snapshot.revision_epoch_hash)
+            prop = outcome.propagation
+            self.journal.log_invalidation(
+                event_id=prop.event_id,
+                target_kind=prop.target_kind,
+                rule_id=prop.rule_id,
+                new_version=prop.new_version,
+                new_policy_epoch_hash=prop.new_policy_epoch_hash,
+                new_revision_epoch_hash=prop.new_revision_epoch_hash,
+                invalidated_modules=prop.invalidate_targets,
+                reason=prop.reason,
+            )
+        return batch_switch.outcome_to_dict(outcome)
+
+    # Revision-entry vocabulary aliases.
+    submit_batch_switch = publish_batch_switch
+    submit_version_batch = publish_batch_switch
+    create_batch_switch = publish_batch_switch
+    batch_version_switch = publish_batch_switch
+    batch_switch_publish = publish_batch_switch
+
+    def release_batch_groups(
+        self,
+        as_of_utc: str | None = None,
+        batch_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Release held coherence groups whose companions have all reached effectivity."""
+        result = self.versioner.release_due_batch_groups(as_of_utc, batch_id)
+        if result.changed and result.snapshot is not None:
+            self._sync_downstream_catalogs()
+            self.hybrid_ranker.invalidate_cache(result.snapshot.combined_epoch_hash)
+            self.ttl_filter.invalidate_cache(result.snapshot.revision_epoch_hash)
+            for rel in result.released_groups:
+                if rel.propagation is not None:
+                    prop = rel.propagation
+                    self.journal.log_invalidation(
+                        event_id=prop.event_id,
+                        target_kind=prop.target_kind,
+                        rule_id=prop.rule_id,
+                        new_version=prop.new_version,
+                        new_policy_epoch_hash=prop.new_policy_epoch_hash,
+                        new_revision_epoch_hash=prop.new_revision_epoch_hash,
+                        invalidated_modules=prop.invalidate_targets,
+                        reason=prop.reason,
+                    )
+        return {
+            "changed": result.changed,
+            "reason_code": result.reason_code,
+            "as_of_utc": result.as_of_utc,
+            "released_rule_ids": list(result.released_rule_ids),
+            "released_groups": [
+                {
+                    "batch_id": g.batch_id,
+                    "group_id": g.group_id,
+                    "released_rule_ids": list(g.released_rule_ids),
+                    "propagation": asdict(g.propagation) if g.propagation else None,
+                }
+                for g in result.released_groups
+            ],
+            "epoch_snapshot": asdict(result.snapshot) if result.snapshot else None,
+        }
+
+    def _default_batch_query(self, readback: Any) -> str:
+        parts = [c.title for c in readback.effective_clauses if c.title]
+        parts.extend(c.subsystem for c in readback.effective_clauses if c.subsystem)
+        return " ".join(dict.fromkeys(parts)) or "信号规程 排障"
+
+    def readback_batch_basis_sheet(
+        self,
+        batch_id: str | None = None,
+        as_of_utc: str | None = None,
+        query_text: str | None = None,
+        credential: DepotCredential | str | None = None,
+        session_id: str | None = None,
+        log_voucher: bool = True,
+    ) -> dict[str, Any]:
+        """Read back the batch's actually-effective clauses through the basis sheet chain.
+
+        The versioner resolver pins one SQLite snapshot and applies the batch
+        coherence verdict; the engine then runs ACL (optional), hybrid ranking
+        and sentence-span verification exactly like ``query_troubleshooting``.
+        The returned sheet therefore contains only clauses the live retrieval
+        path could cite at ``as_of_utc``.
+        """
+        rb = self.versioner.readback_batch(batch_id, as_of_utc)
+        sheet_session = session_id or f"BATCH-READBACK-{batch_id or 'ALL'}-{rb.as_of_utc[:10]}"
+
+        clauses = list(rb.effective_clauses)
+        acl_report_dict: dict[str, Any] | None = None
+        operator_id = "SYSTEM_BATCH_READBACK"
+        pruned_acl_count = 0
+        if credential is not None:
+            cred = self.resolve_credential(credential)
+            operator_id = cred.operator_id
+            access_list = [
+                RuleClauseAccess(
+                    rule_id=c.rule_id,
+                    bureau=c.bureau,
+                    depot=c.depot,
+                    line_code=c.line_code,
+                    clearance_level=c.clearance_level,
+                )
+                for c in clauses
+            ]
+            prune_report = self.acl_pruner.prune_clauses(cred, access_list)
+            allowed_set = set(prune_report.allowed_rule_ids)
+            clauses = [c for c in clauses if c.rule_id in allowed_set]
+            pruned_acl_count = len(prune_report.pruned_rule_ids)
+            acl_report_dict = {
+                "allowed_count": len(prune_report.allowed_rule_ids),
+                "pruned_count": pruned_acl_count,
+                "pruned_rule_ids": list(prune_report.pruned_rule_ids),
+                "conflict_count": len(prune_report.conflicts),
+                "cache_hit": prune_report.cache_hit,
+            }
+
+        query = query_text or self._default_batch_query(rb)
+        parsed = self.turn_parser.parse_dialogue(
+            session_id=sheet_session,
+            turns=[TurnUtterance(turn_index=1, speaker="BATCH_REVISION_ENTRY", text=query)],
+        )
+
+        docs = [
+            SignalCorpusDoc(
+                rule_id=c.rule_id,
+                title=c.title or c.rule_id,
+                subsystem=c.subsystem,
+                raw_text=c.raw_text,
+                logged_rank=1,
+                logged_clicks=0,
+                logged_impressions=1,
+            )
+            for c in clauses
+        ]
+        rank_resp = self.hybrid_ranker.rank(
+            query_text=parsed.expanded_query or parsed.raw_text or query,
+            docs=docs,
+            policy_epoch_hash=rb.combined_epoch_hash,
+        )
+        prob_by_rule = {c.rule_id: c.calibrated_prob for c in rank_resp.candidates}
+        groundable = [
+            GroundableClause(
+                rule_id=c.rule_id,
+                clause_family_id=c.clause_family_id,
+                revision_number=c.revision_number,
+                status=c.status,
+                title=c.title or c.rule_id,
+                subsystem=c.subsystem,
+                raw_text=c.raw_text,
+                calibrated_prob=prob_by_rule.get(c.rule_id, 0.0),
+            )
+            for c in clauses
+            if c.rule_id in prob_by_rule
+        ]
+
+        sheet = self.span_verifier.build_verified_sheet(
+            session_id=sheet_session,
+            query_terms=parsed.query_terms,
+            clauses=groundable,
+            policy_epoch_hash=rb.policy_epoch_hash,
+            revision_epoch_hash=rb.revision_epoch_hash,
+            ood_abstained=rank_resp.ood_abstained,
+            ood_reason=rank_resp.rejection_reason,
+        )
+        cited_ids = tuple(dict.fromkeys(c.rule_id for c in sheet.citations))
+        effective_set = set(rb.effective_rule_ids)
+        sheet_violations = [rid for rid in cited_ids if rid not in effective_set]
+        rb.consistency["sheet_cited_rule_ids"] = list(cited_ids)
+        rb.consistency["sheet_citation_violations"] = sheet_violations
+        rb.consistency["sheet_consistent"] = not sheet_violations and rb.consistency["consistent"]
+
+        voucher_id: str | None = None
+        if log_voucher:
+            voucher = self.journal.log_voucher(
+                session_id=sheet_session,
+                operator_id=operator_id,
+                policy_epoch_hash=rb.policy_epoch_hash,
+                revision_epoch_hash=rb.revision_epoch_hash,
+                pruned_acl_count=pruned_acl_count,
+                abolished_filtered_count=0,
+                ood_abstained=rank_resp.ood_abstained,
+                calibration_ece=rank_resp.calibration.ece,
+                cited_rule_ids=cited_ids,
+                status=sheet.status,
+            )
+            voucher_id = voucher.voucher_id
+
+        return {
+            "voucher_id": voucher_id,
+            "batch_id": rb.batch_id,
+            "as_of_utc": rb.as_of_utc,
+            "epoch_snapshot": {
+                "policy_epoch_hash": rb.policy_epoch_hash,
+                "revision_epoch_hash": rb.revision_epoch_hash,
+                "combined_epoch_hash": rb.combined_epoch_hash,
+            },
+            "consistency": rb.consistency,
+            "adjudication": asdict(rb.adjudication) if rb.adjudication is not None else None,
+            "groups": [asdict(g) for g in rb.groups],
+            "effective_rule_ids": list(rb.effective_rule_ids),
+            "readback_clauses": [asdict(c) for c in rb.effective_clauses],
+            "acl_pruning": acl_report_dict,
+            "ranking": {
+                "ood_abstained": rank_resp.ood_abstained,
+                "rejection_reason": rank_resp.rejection_reason,
+                "calibration": asdict(rank_resp.calibration),
+                "candidates": [asdict(c) for c in rank_resp.candidates],
+                "cache_hit": rank_resp.cache_hit,
+            },
+            "troubleshooting_sheet": {
+                "status": sheet.status,
+                "abstained": sheet.abstained,
+                "cited_rule_ids": list(cited_ids),
+                "summary_steps": list(sheet.summary_steps),
+                "citations": [asdict(c) for c in sheet.citations],
+                "diagnostics": [asdict(d) for d in sheet.diagnostics],
+            },
+        }
+
+    # Basis-sheet readback vocabulary aliases.
+    readback_basis_sheet = readback_batch_basis_sheet
+    batch_readback = readback_batch_basis_sheet
+    readback_batch_sheet = readback_batch_basis_sheet
+
+    def run_batch_switch_demo(self, scenario_path: str | Path | None = None) -> dict[str, Any]:
+        """Run the canonical staggered cross-reference batch narrative end to end."""
+        path = Path(scenario_path) if scenario_path is not None else (
+            self.project_root / "sample_data" / "rule_version_batch_scenario.json"
+        )
+        scenario = read_json_file(path) if path.is_file() else {}
+        legacy_rules = [
+            VersionedRuleState(
+                rule_id=r["rule_id"],
+                clause_family_id=r["clause_family_id"],
+                revision_number=int(r.get("revision_number", 1)),
+                status=r.get("status", "ACTIVE"),
+                effective_from=r["effective_from"],
+                effective_to=r.get("effective_to"),
+                bureau=r.get("bureau", "ALL"),
+                depot=r.get("depot", "ALL"),
+                line_code=r.get("line_code", "ALL"),
+                clearance_level=r.get("clearance_level", "PUBLIC"),
+                title=r.get("title", r["rule_id"]),
+                subsystem=r.get("subsystem", ""),
+                raw_text=r["raw_text"],
+                logged_rank=int(r.get("logged_rank", 1)),
+                logged_clicks=int(r.get("logged_clicks", 0)),
+                logged_impressions=int(r.get("logged_impressions", 1)),
+                row_version=int(r.get("row_version", 1)),
+            )
+            for r in scenario.get("legacy_rules", [])
+        ]
+        if legacy_rules:
+            self.versioner.register_rules(legacy_rules)
+
+        batch = VersionSwitchBatch.from_payload(scenario.get("batch", scenario))
+        t0 = batch.as_of_utc or "2026-12-07T12:00:00Z"
+        t1 = scenario.get("companion_ready_at", "2026-12-20T00:00:00Z")
+        old_history_at = scenario.get("history_as_of", "2025-06-01T00:00:00Z")
+        query = scenario.get("readback_query")
+
+        publish = self.publish_batch_switch(batch)
+        replay = self.publish_batch_switch(batch)
+        adjudication_t0 = self.versioner.adjudicate_batch(batch, t0)
+        adjudication_t1 = self.versioner.adjudicate_batch(batch, t1)
+        readback_t0 = self.readback_batch_basis_sheet(
+            batch.batch_id, t0, query_text=query, session_id="BATCH-DEMO-T0"
+        )
+        readback_t1 = self.readback_batch_basis_sheet(
+            batch.batch_id, t1, query_text=query, session_id="BATCH-DEMO-T1"
+        )
+        history = {
+            rid: [
+                {
+                    "rule_id": h.rule_id,
+                    "revision_number": h.revision_number,
+                    "effective_from": h.effective_from,
+                    "effective_to": h.effective_to,
+                    "raw_text": h.raw_text,
+                }
+                for h in self.versioner.read_rule_history(rid, as_of_utc=old_history_at)
+            ]
+            for rid in scenario.get("history_rule_ids", [])
+        }
+        release = self.release_batch_groups(t1, batch.batch_id)
+
+        return {
+            "mode": "batch_switch_demo",
+            "scenario_id": scenario.get("scenario_id", batch.batch_id),
+            "timeline": {"switch_as_of": t0, "companion_ready_at": t1, "history_as_of": old_history_at},
+            "publish": publish,
+            "retry_replay": {
+                "accepted": replay["accepted"],
+                "reason_code": replay["reason_code"],
+                "idempotent_replay": replay["idempotent_replay"],
+                "batch_id": replay["batch_id"],
+            },
+            "adjudication_t0": asdict(adjudication_t0),
+            "adjudication_t1": asdict(adjudication_t1),
+            "readback_t0": readback_t0,
+            "readback_t1": readback_t1,
+            "history_at_old_period": history,
+            "release_after_companion_due": release,
         }
 
     def run_demo_suite(self) -> dict[str, Any]:

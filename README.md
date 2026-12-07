@@ -13,17 +13,19 @@
 3. `techrule_ttl_filter`：铁总技规修订链 `[effective_from, effective_to)` 半开区间过滤与重叠修订冲突隔离。
 4. `signal_hybrid_ranker`：BM25 + 64 维特征哈希稠密语义 RRF/Z-Score 融合、相关性门控 IPS 曝光纠偏、稳定 LogSumExp 温度校准与 OOD 拒识。
 5. `relay_span_verifier`：排障依据逐句溯源核验（原串字符偏移、UTF-8 字节偏移、SHA-256 摘要及 ACTIVE 状态核查）。
-6. `rail_rule_versioner`：基于 SQLite WAL 的规程修订与 ACL 规则乐观锁版本管理（`row_version` CAS 拒绝陈旧提交）及跨模块缓存失效联动。
+6. `rail_rule_versioner`：基于 SQLite WAL 的规程修订与 ACL 规则乐观锁版本管理（`row_version` CAS 拒绝陈旧提交）及跨模块缓存失效联动；支持**成批换版**：同批互引条文按连通组原子裁定（配套条文未到生效日时整组暂缓，杜绝两版做法拼接）、`batch_id` 幂等发布（超时重试/并发提交只生效一次）、固定 WAL 快照从排障依据单链路回读实际生效条文，并用只追加修订账本保留旧规在历史时段的原文。
 7. `signal_rag_journal`：排障凭证与缓存失效审计台账持久化、当前纪元零引用作废条文一致性对账与原子 JSON 清单导出。
 
 详尽算法规格与陷阱映射见 [docs/SPEC.md](docs/SPEC.md)。
 
 ## 快速启动与验证
 
-### 1. 运行完整单元测试（50 条测试）
+### 1. 运行完整单元测试（74 条测试）
 
 ```bash
 PYTHONPATH=src python3 -m unittest discover -s tests -v
+# 或
+PYTHONPATH=src python3 -m pytest -q
 ```
 
 ### 2. 运行 CLI 演示与退化场景演练
@@ -32,6 +34,8 @@ PYTHONPATH=src python3 -m unittest discover -s tests -v
 PYTHONPATH=src python3 -m railway_signal_rag.cli demo
 PYTHONPATH=src python3 -m railway_signal_rag.cli degraded
 PYTHONPATH=src python3 -m railway_signal_rag.cli audit
+# 成批换版叙事演练（互引组错峰裁定 / 幂等重试 / 依据单回读 / 历史原文）
+PYTHONPATH=src python3 -m railway_signal_rag.cli --state-dir /tmp/batch-demo-state --json batch-demo
 ```
 
 ### 3. 启动标准库 HTTP JSON 服务
@@ -56,6 +60,11 @@ docker compose up --build
 | `POST` | `/api/v1/signal/query` | 提交多轮信号故障追问并输出可溯源排障依据单 |
 | `POST` | `/api/v1/signal/acl/prune` | 预览指定站段凭证的检索前 ACL 裁剪结果 |
 | `POST` | `/api/v1/signal/rules/mutate` | 乐观锁废止旧技规或收紧站段 ACL 并触发下游缓存失效 |
+| `POST` | `/api/v1/signal/rules/batch-switch` | 成批换版：互引组原子裁定 + `batch_id` 幂等提交（同批重试回放首次结果） |
+| `POST` | `/api/v1/signal/batch/readback` | 经检索→校验链路回读批次在指定时刻实际生效的条文与排障依据单 |
+| `GET` | `/api/v1/signal/batches/{batch_id}/readback?as_of_utc=` | 固定快照批次回读（含一致性审计与分组裁定） |
+| `POST` | `/api/v1/signal/batches/release` | 配套条文到点后整组释放 `SCHEDULED` 互引组 |
+| `GET` | `/api/v1/signal/rules/history?rule_id=&as_of_utc=` | 只追加修订账本的历史时刻原文回读 |
 | `POST` | `/api/v1/signal/degraded-check` | 运行 OOD 拒识、陈旧版本拒绝及废止失效传播验证 |
 
 ## 目录结构
@@ -67,7 +76,8 @@ docker compose up --build
 ├── sample_data/
 │   ├── depot_acl_policies.json
 │   ├── interlock_fault_turns.json
-│   └── signal_techrules_corpus.json
+│   ├── signal_techrules_corpus.json
+│   └── rule_version_batch_scenario.json   # 成批换版叙事样例（互引错峰+独立条）
 ├── src/railway_signal_rag/
 │   ├── core/signal_db.py
 │   ├── interlock_turn_parser/
@@ -76,9 +86,16 @@ docker compose up --build
 │   ├── signal_hybrid_ranker/
 │   ├── relay_span_verifier/
 │   ├── rail_rule_versioner/
+│   │   ├── contracts.py
+│   │   ├── rule_wal.py
+│   │   ├── batch_switch.py               # 批次裁定/幂等发布/固定快照回读/历史账本
+│   │   └── service.py
+│   ├── rule_batch_switch/                # 成批换版专用门面（RuleBatchSwitchService）
 │   ├── signal_rag_journal/
 │   ├── pipeline.py
 │   ├── cli.py
 │   └── server.py
 └── tests/
+    ├── test_rail_rule_versioner.py
+    └── test_rule_batch_switch.py         # 24 条成批换版回归测试
 ```

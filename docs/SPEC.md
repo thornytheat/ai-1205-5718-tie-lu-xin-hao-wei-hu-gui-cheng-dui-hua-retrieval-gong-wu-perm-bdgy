@@ -9,7 +9,7 @@
 - `techrule_ttl_filter`（无上游业务依赖）：输入 `RuleRevisionRecord` 列表与 UTC 评估时刻 `as_of_utc`，输出 `TtlFilterResult`（含 `revision_epoch_hash` 与 `RevisionOverlapConflict`）。
 - `signal_hybrid_ranker`（无上游业务依赖）：输入已裁剪且有效期的 `SignalCorpusDoc` 列表与 `RankingConfig`，输出 `HybridRankResponse`（含 `CalibrationAudit` 与 `ood_abstained`）。
 - `relay_span_verifier`（无上游业务依赖）：输入 `GroundableClause` 与查询词元组，输出 `TroubleshootingBasisSheet`（含逐句 `VerifiedCitation` 与 `SpanMismatchDiagnostic`）。
-- `rail_rule_versioner`（仅依赖 `core/signal_db.py`）：在 SQLite WAL 中维护 `tech_rules` 与 `acl_policies` 的 `row_version` 乐观锁与纪元快照 `PolicyEpochSnapshot`。
+- `rail_rule_versioner`（仅依赖 `core/signal_db.py`）：在 SQLite WAL 中维护 `tech_rules` 与 `acl_policies` 的 `row_version` 乐观锁与纪元快照 `PolicyEpochSnapshot`；并提供成批换版 `VersionSwitchBatch`：批次台账 `rule_switch_batches`/`rule_switch_batch_items`、追加式修订账本 `tech_rule_revisions`、同批互引连通组原子裁定、`batch_id` 幂等发布与固定快照回读。
 - `signal_rag_journal`（仅依赖 `core/signal_db.py`）：持久化 `BasisSheetAuditRecord` 与 `InvalidationAuditRecord`，提供一致性对账与原子 JSON 清单导出。
 
 ## 2. 核心数学公式与数值容限
@@ -38,6 +38,13 @@
 6. **OOD 拒识门限**：
    仅统计信息量词（双字切分及技术编码）词法重叠度 $\text{max\_lex}$ 与 64 维特征哈希余弦 $\text{max\_cos}$；当 $\text{max\_lex} < \text{ood\_min\_lex\_overlap}$ 且（$\text{max\_cos} < \text{ood\_min\_cosine}$ 或 $\max \text{BM25} < 0.5$）时触发 `ERR_OOD_NON_SIGNAL_QUERY`，`ood_abstained=True` 并返回空候选集。
 
+7. **成批换版的互引组原子裁定与幂等发布**：
+   批次 $\mathcal B=\{i\}$ 中每条条文携带半开窗口 $[s_i,e_i)$ 与同批互引集合 $R_i$（显式 `cross_refs` 或原串中对同批 `rule_id`/`item_id` 的精确提及）。以批次内条文为顶点、互引关系为无向边求连通分量 $\mathcal G$（换版协调组）。评估时刻 $t$ 下条文窗口状态为：$t<s_i$ 为 `NOT_YET_EFFECTIVE`，$e_i\le t$ 为 `EXPIRED`，$e_i\le s_i$ 为 `MALFORMED_INTERVAL`，否则 `TIME_READY`。裁定规则：
+   - 单条文独立组：窗口就绪即 `ACTIVATE`，否则 `HOLD`（各自时效原因码）。
+   - 互引组：仅当组内**全部**成员 `TIME_READY` 时整组 `ACTIVATE`（`OK_BATCH_GROUP_COHERENT`）；任一支援配套条文未到生效日，则整组（含已到点的主条文）一律 `HOLD`，主条文原因码 `ERR_BATCH_COMPANION_NOT_EFFECTIVE` 并登记 `companion_rule_ids`，使排障依据单不可能出现“新 A 做法 + 旧 B 做法”的拼接。
+   - 发布以 `batch_id` 为幂等键，在单个 `BEGIN IMMEDIATE` 事务内完成材料化 upsert、`tech_rule_revisions` 追加、批次台账与单次 `epoch_seq+1`；同 `batch_id` 重试（含发布超时后的重试或并发提交）返回首次存储的 `BatchPublishOutcome`（`idempotent_replay=True`，`OK_BATCH_IDEMPOTENT_REPLAY`），目录效果与 `row_version` 只生效一次；同 `batch_id` 不同载荷返回 `ERR_BATCH_ID_CONFLICT`。
+   - 回读在单一 WAL 读事务内固定快照，将批次裁定视图（`ACTIVATE` 按 ACTIVE、`HOLD` 按 `SCHEDULED` 虚拟记录）与现行目录合并后再执行半开区间与同族重叠仲裁；`tech_rule_revisions` 为只追加账本，历史时刻 $t_h$ 按 $s\le t_h<e$ 过滤即可取回旧规原文，不受其后换版影响。
+
 ## 3. 退化样本与错误原因码表
 
 | 原因码 | 触发模块 | 含义 |
@@ -54,3 +61,8 @@
 | `ERR_SPAN_HASH_MISMATCH` | `relay_span_verifier` | 引文内容或 SHA-256 摘要被篡改 |
 | `ERR_ABOLISHED_CLAUSE_CITED` | `relay_span_verifier` | 试图引用非 ACTIVE 状态条文 |
 | `ERR_STALE_VERSION` | `rail_rule_versioner` | SQLite WAL 乐观锁拒绝陈旧 `expected_version` 写入 |
+| `ERR_BATCH_INVALID_ITEM` | `rail_rule_versioner.batch_switch` | 批次缺 `batch_id`/条文、`rule_id` 重复或时间窗非法，整批拒收 |
+| `ERR_BATCH_ID_CONFLICT` | `rail_rule_versioner.batch_switch` | 同一 `batch_id` 以不同载荷重复提交 |
+| `ERR_BATCH_COMPANION_NOT_EFFECTIVE` | `rail_rule_versioner.batch_switch` | 同批互引组内配套条文未到生效日，到点主条文随整组暂缓 |
+| `OK_BATCH_PUBLISHED` / `OK_BATCH_IDEMPOTENT_REPLAY` | `rail_rule_versioner.batch_switch` | 批次首次原子提交 / 同批重试回放首次结果且不重复生效 |
+| `OK_BATCH_GROUP_RELEASED` | `rail_rule_versioner.batch_switch` | 互引组全部到点后整组由 `SCHEDULED` 释放为 `ACTIVE` |

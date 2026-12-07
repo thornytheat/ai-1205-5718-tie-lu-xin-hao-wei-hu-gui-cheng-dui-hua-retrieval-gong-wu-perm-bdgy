@@ -6,6 +6,7 @@ import argparse
 import sys
 from typing import Sequence
 
+from .core.signal_db import read_json_file
 from .interlock_turn_parser import TurnUtterance
 from .pipeline import SignalRagEngine, serialize_json
 from .rail_rule_versioner import RuleMutationRequest
@@ -39,6 +40,23 @@ def build_parser() -> argparse.ArgumentParser:
     r_cmd.add_argument("--reason", default="CLI rule revocation")
 
     sub.add_parser("audit", help="Reconcile journal vouchers against current abolished rules and export manifest")
+
+    bdemo_cmd = sub.add_parser("batch-demo", help="Run the staggered cross-reference batch switch narrative")
+    bdemo_cmd.add_argument("--scenario", default=None, help="Optional scenario JSON path")
+
+    bp_cmd = sub.add_parser("batch-publish", help="Publish an idempotent batch version switch from a JSON file")
+    bp_cmd.add_argument("--batch-file", required=True, help="JSON file containing the batch payload (or {\"batch\": ...})")
+    bp_cmd.add_argument("--as-of", default=None, help="Override adjudication instant (ISO-8601 UTC)")
+
+    br_cmd = sub.add_parser("batch-readback", help="Read back actually effective batch clauses via the basis sheet chain")
+    br_cmd.add_argument("--batch-id", required=True)
+    br_cmd.add_argument("--as-of", default=None)
+    br_cmd.add_argument("--query", default=None)
+    br_cmd.add_argument("--credential-id", default=None)
+
+    brel_cmd = sub.add_parser("batch-release", help="Release held coherence groups whose companions are due")
+    brel_cmd.add_argument("--batch-id", default=None)
+    brel_cmd.add_argument("--as-of", default=None)
 
     s_cmd = sub.add_parser("serve", help="Launch stdlib HTTP JSON API server")
     s_cmd.add_argument("--host", default="0.0.0.0")
@@ -133,6 +151,42 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         print(serialize_json(payload))
         return 0 if rec.consistent else 2
+
+    if args.command == "batch-demo":
+        result = engine.run_batch_switch_demo(args.scenario)
+        print(serialize_json(result))
+        t0 = result["readback_t0"]
+        t1 = result["readback_t1"]
+        print(
+            f"[batch-demo {result['scenario_id']}] publish={result['publish']['reason_code']} "
+            f"replay={result['retry_replay']['reason_code']} "
+            f"t0_effective={t0['effective_rule_ids']} "
+            f"t0_consistent={t0['consistency']['consistent']} "
+            f"t1_effective={t1['effective_rule_ids']} "
+            f"release={result['release_after_companion_due']['changed']}"
+        )
+        return 0
+
+    if args.command == "batch-publish":
+        payload = read_json_file(args.batch_file)
+        result = engine.publish_batch_switch(payload, as_of_utc=args.as_of)
+        print(serialize_json(result))
+        return 0 if result.get("accepted") else 2
+
+    if args.command == "batch-readback":
+        result = engine.readback_batch_basis_sheet(
+            batch_id=args.batch_id,
+            as_of_utc=args.as_of,
+            query_text=args.query,
+            credential=args.credential_id,
+        )
+        print(serialize_json(result))
+        return 0 if result["consistency"]["consistent"] else 2
+
+    if args.command == "batch-release":
+        result = engine.release_batch_groups(as_of_utc=args.as_of, batch_id=args.batch_id)
+        print(serialize_json(result))
+        return 0
 
     return 1
 
